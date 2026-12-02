@@ -6,7 +6,7 @@ namespace AlienProject\PDFReport;
  * PDFFontSettings class
  *
  * File :       PDFFontSettings.php
- * @version  	1.0.12 - 05/10/2026
+ * @version  	1.0.13 - 02/12/2026
  */
 class PDFFontSettings
 {

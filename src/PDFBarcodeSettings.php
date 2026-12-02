@@ -6,7 +6,7 @@ namespace AlienProject\PDFReport;
  * PDFBarcodeSettings class
  *
  * File :       PDFBarcodeSettings.php
- * @version  	1.0.12 - 05/10/2026
+ * @version  	1.0.13 - 02/12/2026
  */
 class PDFBarcodeSettings
 {

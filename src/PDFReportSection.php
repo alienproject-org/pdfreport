@@ -9,7 +9,7 @@ namespace AlienProject\PDFReport;
  * (for example the lines of an invoice)
  *
  * File :       PDFReportSection.php
- * @version  	1.0.12 - 05/10/2026
+ * @version  	1.0.13 - 02/12/2026
  */
 class PDFReportSection
 {

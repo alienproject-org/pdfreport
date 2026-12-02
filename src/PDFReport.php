@@ -18,7 +18,7 @@ namespace AlienProject\PDFReport;
  * 
  * File :       PDFReport.php
  * @package  	PDFReport - Library for generating PDF documents based on XML template
- * @version  	1.0.12 - 05/10/2026
+ * @version  	1.0.13 - 02/12/2026
  * @category    PHP Class Library
  * @copyright 	2026 - Alien Project
  * @license 	https://alienproject.org/index/gnu_lgpl
@@ -31,7 +31,7 @@ namespace AlienProject\PDFReport;
 class PDFReport
 {
     public const CHART_TITLE_MARGIN = 1.5;              // Space (mm) between the built-in title of a chart and the chart area
-	public string $version = '1.0.12 - 05/10/2026';
+	public string $version = '1.0.13 - 02/12/2026';
     public string $xmlTemplateFileName = '';            // Transformations : XML template file name -> XML template string -> Template array
     public string $xmlTemplate = '';                    // XML template string
     private $template = null;                           // Template (array format) extracted from the XML template string
@@ -59,6 +59,11 @@ class PDFReport
     private string $outputData = '';                    // Document returned by the output element when dest is "S" (PDF as string) or "E" (base64 email attachment)
     private ?int $totalPages = null;                    // Total number of pages ({PAGECOUNT}), known after the first build pass
     private bool $countingPass = false;                 // true : first build pass, only to count the pages (no output)
+    // Tables (version 1.0.13)
+    private array $tableData = [];                      // Data rows of the tables set by SetTableData : table id => rows
+    private array $tables = [];                         // Printed tables : table id => end position and page break settings (used by print_content after="id")
+    private ?array $tableRow = null;                    // Current row of the table being printed : ['id' => table id, 'row' => row] (placeholders {id.field})
+    private bool $tableRendering = false;               // true : a table is being printed
 
 
     // ***************************
@@ -351,6 +356,22 @@ class PDFReport
     // ***************************
 
     /**
+     * Set the data rows of a table (version 1.0.13). The rows set here are used instead of the <datalist> or <rows>
+     * element of the table.
+     *
+     * @access public
+     * @param string $tableId               Table id (id attribute of the <table> element)
+     * @param array $rows                   Data rows, each row is an associative array : field name => value
+     * @return void                         No return
+     */
+    public function SetTableData(string $tableId, array $rows): void
+    {
+        $this->tableData[strtolower(trim($tableId))] = array_values($rows);
+    }
+
+    // ***************************
+
+    /**
      * Set the sectionName session as the current session (called when "session" build starts)
      * Returns the total number of records to process, return 0 when no data are available 
      * 
@@ -507,6 +528,14 @@ class PDFReport
                     $fieldvalue = '';
 				// Datalist data field
 				$sRet = str_ireplace('{' . $datalistkey . '.' . $fieldkey . '}', $fieldvalue, $sRet);
+            }
+        }
+        // Look for field name in the row of the table being printed, eg. : {t1.amount} (version 1.0.13)
+        if ($this->tableRow !== null) {
+            $prefix = '{' . $this->tableRow['id'] . '.';
+            foreach ($this->tableRow['row'] as $fieldkey => $fieldvalue) {
+                if (is_array($fieldvalue)) continue;
+                $sRet = str_ireplace($prefix . $fieldkey . '}', (string)($fieldvalue ?? ''), $sRet);
             }
         }
 		// Look for constant name in a specific section name, eg. : {invoice_header.PAGEINDEX}
@@ -750,6 +779,8 @@ class PDFReport
         $this->prevSec = null;
         $this->currentSectionId = '';
         $this->outputData = '';
+        $this->tables = [];
+        $this->tableRow = null;
         // The data providers are executed again in the second pass
         foreach ($this->sections as $section) $section->Reset();
         foreach ($this->datalist as $datalist) $datalist->Reset();
@@ -762,6 +793,7 @@ class PDFReport
     {
         PDFLog::Write("BuildReport-Begin");
         $this->outputData = '';
+        $this->tables = [];
         if ($this->template == null) {
             // Error
             throw new \Exception('PDFReport.BuildReport() : Missing XML template. Use LoadTemplate or SetTemplate before to run this method.');
@@ -962,6 +994,11 @@ class PDFReport
             $x_offset += $sec->OffsetX();                           // Adds x-offset of the current column (section with more columns)
             $y_offset += $sec->OffsetY();                           // Adds y-offset (optional) of the current section being processed
         }
+        // Content printed after a table (version 1.0.13), eg. <print_content after="t1" gap="5" height="35">notes</print_content>
+        $afterTable = strtolower(trim((string)$this->LoadValue($print_content, 'after', '')));
+        if ($afterTable !== '') {
+            $y_offset += $this->PlaceContentAfterTable($afterTable, $print_content);
+        }
         $content = $this->contents[$id_content];
         // Process content elements (PDF document objects)
         foreach ($content as $key => $element) {
@@ -1023,6 +1060,11 @@ class PDFReport
                 case 'kpichart':
                     if ($this->EvaluateCondition($this->LoadValue($element, 'printif', '')))
                         $this->ProcessKpiChart($key, $element, $x_offset, $y_offset);
+                    break;
+                case 'table':
+                    // Table (version 1.0.13)
+                    if ($this->EvaluateCondition($this->LoadValue($element, 'printif', '')))
+                        $this->ProcessTable($key, $element, $x_offset, $y_offset);
                     break;
                 case 'font':
 					$this->font = $this->ProcessFont($key, $element);
@@ -1497,6 +1539,366 @@ class PDFReport
         $chart->valueFormat = $this->LoadValue($element, 'valueformat|format|valuemask|mask', '', false);
         $chart->render($this);
 	}
+
+    // ***************************
+
+    /**
+     * Print a table (version 1.0.13): header row, data rows (from SetTableData, a <datalist> or static <rows>) and totals
+     * row. When the rows do not fit in the page the table continues on new pages.
+     *
+     * @access private
+     * @param string $key			        Element key
+     * @param string $element			    Associative array element with table settings (position, columns, styles, data, ..)
+     * @return void                         No return
+     */
+    private function ProcessTable($key, $element, $x_offset, $y_offset) : void
+    {
+        if ($this->tableRendering) {
+            throw new \Exception('PDFReport.ProcessTable() : A table cannot be printed while another table is printed (eg. in its page_header or page_footer content)');
+        }
+        $sec = $this->GetCurrentSection();
+        if ($sec != null && $sec->HasDataProvider() && $sec->page === null) {
+            throw new \Exception('PDFReport.ProcessTable() : A table cannot be printed in the section [' . $sec->id . '] (section with data rows and without page element). Print it in a section without data provider, or in a section with a page element (one record per page)');
+        }
+
+        $id = strtolower(trim((string)$this->LoadValue($element, 'id', 'table')));
+
+        // Font of the data rows (optional, use default font if not set)
+        $font = $this->font;
+        $font_element = $this->LoadValue($element, 'font', []);
+        if (is_array($font_element) && count($font_element) > 0) {
+            $font = $this->ProcessFont('', $font_element);
+        }
+        $table = new PDFTable($id, $font);
+
+        // Position and size
+        $table->x = (float)$this->LoadValue($element, 'x|x1', 0, true) + $x_offset;
+        $table->yStart = (float)$this->LoadValue($element, 'y_start|y|y1', 0, true) + $y_offset;
+        if ($this->ValueExists($element, 'width')) {
+            $table->width = (float)$this->LoadValue($element, 'width', 0);
+        } elseif ($this->ValueExists($element, 'x2')) {
+            $table->width = (float)$this->LoadValue($element, 'x2', 0) + $x_offset - $table->x;
+        }
+        $table->yEnd = (float)$this->LoadValue($element, 'y_end', $this->pdf->getPageHeight() - 10);
+        $table->yStartNext = (float)$this->LoadValue($element, 'y_start_next', $table->yStart);
+        $table->rowHeight = (float)$this->LoadValue($element, 'row_height', 6.0);
+        $table->rowsCount = (int)$this->LoadValue($element, 'rows_count', 0);
+        $table->headerHeight = (float)$this->LoadValue($element, 'header_height', $table->rowHeight);
+        $table->vertAlign = (string)$this->LoadValue($element, 'vertalign|textvertalign', 'M');
+
+        // Header, empty table, truncated values, borders
+        $table->showHeader = $this->IsTrueValue($this->LoadValue($element, 'show_header|showheader', 'yes'));
+        $table->repeatHeader = $this->IsTrueValue($this->LoadValue($element, 'repeat_header|repeatheader', 'yes'));
+        $table->emptyText = (string)$this->LoadValue($element, 'empty_text|emptytext', '', false, true);
+        $ellipsis = (string)$this->LoadValue($element, 'ellipsis', '...');
+        if (in_array(strtolower(trim($ellipsis)), ['no', 'off', '0', 'false', 'n'])) $ellipsis = '';
+        elseif ($this->IsTrueValue($ellipsis)) $ellipsis = '...';
+        $table->ellipsis = $ellipsis;
+        $table->border = (string)$this->LoadValue($element, 'border', 'A');
+        $linestyle_element = $this->LoadValue($element, 'linestyle', []);
+        if (is_array($linestyle_element) && count($linestyle_element) > 0) {
+            $table->outerLine = $this->ProcessLineStyle('', $linestyle_element, false, false);
+            $table->innerLine = $table->outerLine;
+        }
+        $linestyle_element = $this->LoadValue($element, 'outerlinestyle', []);
+        if (is_array($linestyle_element) && count($linestyle_element) > 0) {
+            $table->outerLine = $this->ProcessLineStyle('', $linestyle_element, false, false);
+        }
+        $linestyle_element = $this->LoadValue($element, 'innerlinestyle', []);
+        if (is_array($linestyle_element) && count($linestyle_element) > 0) {
+            $table->innerLine = $this->ProcessLineStyle('', $linestyle_element, false, false);
+        }
+
+        // Fonts and backgrounds
+        $font_element = $this->LoadValue($element, 'headerfont', []);
+        if (is_array($font_element) && count($font_element) > 0) {
+            $table->headerFont = $this->ProcessFont('', $font_element, $table->headerFont);
+        }
+        $font_element = $this->LoadValue($element, 'totalfont', []);
+        if (is_array($font_element) && count($font_element) > 0) {
+            $table->totalFont = $this->ProcessFont('', $font_element, $table->totalFont);
+        }
+        $table->fill = $this->LoadTableFill($element, 'fill|fillstyle');
+        $table->altFill = $this->LoadTableFill($element, 'altfill');
+        $table->headerFill = $this->LoadTableFill($element, 'headerfill');
+        $table->totalFill = $this->LoadTableFill($element, 'totalfill');
+
+        // Columns
+        $columns_element = $this->LoadValue($element, 'columns', [], true);
+        if (is_array($columns_element)) {
+            foreach ($columns_element as $columnKey => $column_element) {
+                if (explode('.', $columnKey)[0] == 'column' && is_array($column_element)) {
+                    $table->columns[] = $this->ProcessTableColumn($column_element, $table->font);
+                }
+            }
+        }
+
+        // Conditional row styles
+        foreach ($this->LoadAllNodes($element, 'rowstyle') as $style_element) {
+            $table->rowStyles[] = $this->ProcessTableStyle($style_element);
+        }
+
+        // Totals row : <totals label="Total" height="7" align="L"> <font .../> <fill .../> </totals>
+        $table->totalHeight = (float)$this->LoadValue($element, 'total_height', $table->rowHeight);
+        $showTotals = 'auto';
+        $totals_element = $this->LoadValue($element, 'totals', null);
+        if (is_array($totals_element)) {
+            $table->totalLabel = (string)$this->LoadValue($totals_element, 'label|text|value', '', false, true);
+            $table->totalHeight = (float)$this->LoadValue($totals_element, 'height', $table->totalHeight);
+            $table->totalAlign = (string)$this->LoadValue($totals_element, 'align|horizalign', 'L');
+            $showTotals = strtolower(trim((string)$this->LoadValue($totals_element, 'show|visible', 'auto')));
+            $font_element = $this->LoadValue($totals_element, 'font', []);
+            if (is_array($font_element) && count($font_element) > 0) {
+                $table->totalFont = $this->ProcessFont('', $font_element, $table->totalFont);
+            }
+            $table->totalFill = $this->LoadTableFill($totals_element, 'fill|fillstyle') ?? $table->totalFill;
+        } elseif (is_string($totals_element)) {
+            $table->totalLabel = (string)$this->ReplaceTags($totals_element);
+        }
+        if ($showTotals == 'auto') {
+            // The totals row is printed when a column has an aggregate function or a total text
+            foreach ($table->columns as $column) {
+                if ($column->aggregate !== '' || $column->totalText !== '') $table->showTotals = true;
+            }
+        } else {
+            $table->showTotals = $this->IsTrueValue($showTotals);
+        }
+
+        // Pages added by the table : page settings, contents printed at the end (page_footer) and at the beginning (page_header) of each page
+        $page_node = $this->LoadNode($element, 'page', []);
+        if (is_array($page_node) && count($page_node) > 0) {
+            $page = $this->ProcessPage('', $page_node, false);
+        } else {
+            $page = ($sec != null && $sec->page != null) ? $sec->page : $this->page;
+        }
+        $pageHeader = strtolower(trim((string)$this->LoadValue($element, 'page_header', '')));
+        $pageFooter = strtolower(trim((string)$this->LoadValue($element, 'page_footer', '')));
+        foreach ([$pageHeader, $pageFooter] as $contentId) {
+            if ($contentId !== '' && !array_key_exists($contentId, $this->contents)) {
+                throw new \Exception('PDFReport.ProcessTable() : Missing XML content element [' . $contentId . '] (page_header / page_footer of the table [' . $id . '])');
+            }
+        }
+        $info = [ 'y' => 0.0, 'y_end' => $table->yEnd, 'y_start_next' => $table->yStartNext,
+                  'page' => $page, 'page_header' => $pageHeader, 'page_footer' => $pageFooter ];
+
+        // Data rows : SetTableData, <datalist id="..."/> or static <rows><row field="value" .../></rows>
+        $dtlist = null;
+        if (array_key_exists($id, $this->tableData)) {
+            $table->rows = $this->tableData[$id];
+        } else {
+            $datalist_element = $this->LoadValue($element, 'datalist', '');
+            $datalistId = is_array($datalist_element) ? (string)$this->LoadValue($datalist_element, 'id', '') : (string)$datalist_element;
+            $datalistId = trim($datalistId);
+            if ($datalistId !== '') {
+                if (!array_key_exists($datalistId, $this->datalist)) {
+                    throw new \Exception('PDFReport.ProcessTable() : Datalist [' . $datalistId . '] not found, set it with SetDatalist (table [' . $id . '])');
+                }
+                $dtlist = $this->datalist[$datalistId];
+                $dtlist->Reset();
+                $dtlist->setQuery($this->ReplaceTags($dtlist->getQueryRaw()));      // Placeholders in the query, eg. invoice_id={inv.id}
+                if ($dtlist->ExecuteQuery() > 0) {
+                    while (!$dtlist->EndOfData()) {
+                        $table->rows[] = $dtlist->row;
+                        $dtlist->NextRecord();
+                    }
+                }
+            } else {
+                $rows_element = $this->LoadValue($element, 'rows', []);
+                if (is_array($rows_element)) {
+                    foreach ($rows_element as $row_element) {
+                        if (!is_array($row_element)) continue;
+                        $row = [];
+                        foreach ($row_element as $fieldKey => $fieldValue) {
+                            $row[explode('.', $fieldKey)[0]] = is_array($fieldValue) ? '' : (string)$this->ReplaceTags($fieldValue);
+                        }
+                        $table->rows[] = $row;
+                    }
+                }
+            }
+        }
+        foreach ($table->rows as $row) {
+            if (!is_array($row)) {
+                throw new \Exception('PDFReport.ProcessTable() : Each data row of the table [' . $id . '] must be an associative array');
+            }
+        }
+
+        // Callbacks : conditions, placeholders, current row, page break
+        $table->evaluate = fn(string $condition): bool => $this->EvaluateCondition($condition);
+        $table->replaceTags = fn(string $text): string => (string)$this->ReplaceTags($text);
+        $table->onRow = function (?array $row, int $rowNumber) use ($id, $dtlist) {
+            $this->tableRow = ($row === null) ? null : [ 'id' => $id, 'row' => $row + [ 'ROWNUM' => $rowNumber ] ];
+            if ($dtlist != null) $dtlist->row = $row;                       // Placeholders {datalist_id.field}
+        };
+        $table->onPageBreak = function () use ($info) {
+            $this->TablePageBreak($info);
+        };
+
+        // Print the table
+        $this->tableRendering = true;
+        try {
+            $table->Render($this);
+        } finally {
+            $this->tableRendering = false;
+            $this->tableRow = null;
+            if ($dtlist != null) $dtlist->row = null;
+        }
+
+        // End position (for print_content after="id") and variables {id.Y_END}, {id.ROWCOUNT}, {id.TOTAL.field}
+        $info['y'] = $table->yPrinted;
+        $this->tables[$id] = $info;
+        $this->SetVar($id . '.Y_END', round($table->yPrinted, 2));
+        $this->SetVar($id . '.ROWCOUNT', count($table->rows));
+        foreach ($table->columns as $column) {
+            if ($column->aggregate !== '' && $column->field !== '') {
+                $this->SetVar($id . '.TOTAL.' . $column->field, $column->GetAggregate() ?? '');
+            }
+        }
+    }
+
+    // ***************************
+
+    /**
+     * Reads a <column> element of a table (version 1.0.13)
+     */
+    private function ProcessTableColumn($element, PDFFontSettings $tableFont) : PDFTableColumn
+    {
+        $column = new PDFTableColumn();
+        $column->field = strtolower(trim((string)$this->LoadValue($element, 'field|name', '')));
+        $column->value = (string)$this->LoadValue($element, 'value', '');
+        if ($column->field === '' && $column->value === '') {
+            throw new \Exception('PDFReport.ProcessTableColumn() : Missing field (or value) attribute of a table column');
+        }
+        $column->title = (string)$this->LoadValue($element, 'title|header', '', false, true);
+        $column->width = trim((string)$this->LoadValue($element, 'width', '*'));
+        $column->align = (string)$this->LoadValue($element, 'align|horizalign|textalign', 'L');
+        $column->headerAlign = (string)$this->LoadValue($element, 'headeralign', '');
+        $column->format = (string)$this->LoadValue($element, 'valueformat|format|valuemask|mask', '');
+        $aggregate = strtoupper(trim((string)$this->LoadValue($element, 'aggregate|total', '')));
+        if ($aggregate == 'AVERAGE') $aggregate = 'AVG';
+        if ($aggregate !== '' && !in_array($aggregate, PDFTableColumn::AGGREGATES)) {
+            throw new \Exception('PDFReport.ProcessTableColumn() : Invalid aggregate [' . $aggregate . '] of the column [' . $column->field . '], use: ' . implode(', ', PDFTableColumn::AGGREGATES));
+        }
+        $column->aggregate = $aggregate;
+        $column->totalFormat = (string)$this->LoadValue($element, 'totalformat', '');
+        $column->totalText = (string)$this->LoadValue($element, 'totaltext', '');
+        $textFitCode = strtoupper(trim((string)$this->LoadValue($element, 'textfit', '')));
+        $column->textFit = ($textFitCode === '' || $textFitCode[0] === 'T') ? null : $this->NormalizeTextFit($textFitCode);
+        $font_element = $this->LoadValue($element, 'font', []);
+        if (is_array($font_element) && count($font_element) > 0) {
+            $column->font = $this->ProcessFont('', $font_element, $tableFont);
+        }
+        $column->fill = $this->LoadTableFill($element, 'fill|fillstyle');
+        foreach ($this->LoadAllNodes($element, 'style') as $style_element) {
+            $column->styles[] = $this->ProcessTableStyle($style_element);
+        }
+        return $column;
+    }
+
+    // ***************************
+
+    /**
+     * Reads a conditional style of a table row (<rowstyle>) or cell (<style>) (version 1.0.13)
+     */
+    private function ProcessTableStyle($element) : PDFTableStyle
+    {
+        if (!is_array($element)) $element = [];
+        $fontStyle = $this->LoadValue($element, 'fontstyle', null);
+        return new PDFTableStyle((string)$this->LoadValue($element, 'when|condition|if', ''),
+                                 (string)$this->LoadValue($element, 'color|fontcolor', '', false, true),
+                                 (string)$this->LoadValue($element, 'fill|fillcolor|backcolor', '', false, true),
+                                 ($fontStyle === null || is_array($fontStyle)) ? null : (string)$fontStyle,
+                                 (float)$this->LoadValue($element, 'fontsize', 0));
+    }
+
+    // ***************************
+
+    /**
+     * Reads the background of a table element: a child element (eg. <altfill color="F5F5F5"/>, solid if type is not set) or
+     * an attribute with the color (eg. altfill="F5F5F5"). Returns null when not set or type="N" (version 1.0.13)
+     */
+    private function LoadTableFill($element, string $nodeKey) : ?PDFFillSettings
+    {
+        $fill_element = $this->LoadValue($element, $nodeKey, null);
+        if (is_array($fill_element)) {
+            if (count($fill_element) == 0) return null;
+            $type = strtoupper(trim((string)$this->LoadValue($fill_element, 'type', 'S')));
+            if ($type == 'N' || $type == '') return null;
+            $color1 = ltrim(trim((string)$this->LoadValue($fill_element, 'startcolor|color|color1', 'FFFFFF', false, true)), '#');
+            $color2 = ltrim(trim((string)$this->LoadValue($fill_element, 'endcolor|color2', $color1, false, true)), '#');
+            $orientation = strtolower((string)$this->LoadValue($fill_element, 'orientation', 'horizontal'));
+            return new PDFFillSettings($type, $color1, $color2, str_starts_with($orientation, 'v'));
+        }
+        if (is_scalar($fill_element) && trim((string)$fill_element) !== '') {
+            return new PDFFillSettings('S', ltrim(trim((string)$this->ReplaceTags((string)$fill_element)), '#'));
+        }
+        return null;
+    }
+
+    // ***************************
+
+    /**
+     * Ends the current page of a table and adds a new page: prints the page_footer content, adds the page, prints
+     * the page_header content (version 1.0.13)
+     */
+    private function TablePageBreak(array $info) : void
+    {
+        if ($info['page_footer'] !== '') {
+            $this->ProcessContent($info['page_footer']);
+        }
+        $this->PdfAddPage($info['page']);
+        if ($info['page_header'] !== '') {
+            $this->ProcessContent($info['page_header']);
+        }
+    }
+
+    // ***************************
+
+    /**
+     * Position of a content printed after a table (version 1.0.13), <print_content after="t1" ...>
+     *  position="relative" (default) : the y of the content are relative to the end of the table (+ gap). With height set, when
+     *                                  the content does not fit above the y_end of the table, it is printed on a new page at y_start_next
+     *  position="fixed" top="240"    : the y of the content are absolute. When the table ends below top, the content is printed on a new page
+     * The next content after the same table is placed below this one (top + height).
+     *
+     * @return float                        Y offset to add to the content
+     */
+    private function PlaceContentAfterTable(string $tableId, $print_content) : float
+    {
+        if (!array_key_exists($tableId, $this->tables)) {
+            throw new \Exception('PDFReport.ProcessContent() : The table [' . $tableId . '] of the after attribute has not been printed yet');
+        }
+        $info = $this->tables[$tableId];
+        $height = (float)$this->LoadValue($print_content, 'height', 0);
+        $position = strtolower(trim((string)$this->LoadValue($print_content, 'position', 'relative')));
+        if (str_starts_with($position, 'f')) {
+            // Fixed position
+            if (!$this->ValueExists($print_content, 'top')) {
+                throw new \Exception('PDFReport.ProcessContent() : Missing top attribute of the content printed after the table [' . $tableId . '] with position="fixed"');
+            }
+            $top = (float)$this->LoadValue($print_content, 'top', 0);
+            if ($info['y'] > $top + PDFTable::EPSILON) {
+                $this->TablePageBreak($info);
+            }
+            $this->tables[$tableId]['y'] = $top + $height;
+            return 0.0;
+        }
+        // Relative position
+        $top = $info['y'] + (float)$this->LoadValue($print_content, 'gap', 0);
+        if ($height > 0 && $top + $height > $info['y_end'] + PDFTable::EPSILON) {
+            $this->TablePageBreak($info);
+            $top = $info['y_start_next'];
+        }
+        $this->tables[$tableId]['y'] = $top + $height;
+        return $top;
+    }
+
+    // ***************************
+
+    // true for the values on, 1, yes, y, true (case insensitive)
+    private function IsTrueValue($value) : bool
+    {
+        return !is_array($value) && in_array(strtolower(trim((string)$value)), ['on', '1', 'yes', 'y', 'true']);
+    }
 
     // ***************************
 	

@@ -8,7 +8,7 @@ For general information about this project, visit: https://alienproject.org
 
 ### How the PDFReport library works
 
-The library uses an XML template that describes the structure of the PDF document (for example, page size and orientation, objects to display: text, lines, rectangles, barcodes, graphics, etc.) and the data to print (via placeholders that are automatically replaced with the data).
+The library uses an XML template that describes the structure of the PDF document (for example, page size and orientation, objects to display: text, lines, rectangles, barcodes, tables, graphics, etc.) and the data to print (via placeholders that are automatically replaced with the data).
 
 ### PHP Code Example
 
@@ -143,7 +143,11 @@ Create an XML file in the root folder with the following code:
 
 ## Version History
 
-**Last version: 1.0.12 - 05 Oct. 2026**
+**Last version: 1.0.13 - 02 Dec. 2026**
+
+### Ver. 1.0.13 - 02 Dec. 2026
+- New `<table>` element: tables with column titles and widths (fixed, or `*` for the space left by the other columns), formatted values, long values truncated with an ellipsis, totals row with the aggregate functions `sum`, `avg`, `min`, `max` and `count`, alternate row backgrounds, conditional text and background colors of the rows and of the cells (`<rowstyle>`, `<style>`), configurable borders. A long table continues on new pages, with the header row repeated and the `page_header` / `page_footer` contents. The rows are read from a datalist (data provider), from a PHP array (new `SetTableData` method) or from the template. See the [Table](https://alienproject.org/help/index/45) page of the guide
+- New `after` attribute of `<print_content>`: prints a content (eg. notes, a summary, the signatures) right after the end of a table, or at a fixed position on the last page of the table (`position="fixed" top="..."`)
 
 ### Ver. 1.0.12 - 05 Oct. 2026
 - **Requirements:** PHP 8.1 or later (the library already used PHP 8.1 functions)
@@ -300,4 +304,4 @@ By accessing the reserved area, you can interactively run the example reports pr
 
 For more information and examples, visit the main project website: https://alienproject.org
 
-Last document update: 05 Oct. 2026
+Last document update: 02 Dec. 2026

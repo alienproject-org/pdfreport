@@ -6,7 +6,7 @@ namespace AlienProject\PDFReport;
  * Class for managing the configuration of a chart legend
  * 
  * File :       PDFLegendSettings.php
- * @version  	1.0.12 - 05/10/2026
+ * @version  	1.0.13 - 02/12/2026
  */
 class PDFLegendSettings 
 {    

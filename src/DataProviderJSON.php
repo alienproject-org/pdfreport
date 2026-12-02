@@ -21,7 +21,7 @@ namespace AlienProject\PDFReport;
  *      $report->SetSection('ord_det', new DataProviderJSON('orders.json', 'orderNumber={ord.orderNumber}', [ 'path' => 'lines' ]));
  *
  * File :       DataProviderJSON.php
- * @version  	1.0.12 - 05/10/2026
+ * @version  	1.0.13 - 02/12/2026
  */
 class DataProviderJSON extends DataProviderArray
 {

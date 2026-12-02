@@ -11,7 +11,7 @@ use PDOStatement;
  * Doctrine data provider class
  * 
  * File :       DataProviderDoctrine.php
- * @version     1.0.12 - 05/10/2026
+ * @version     1.0.13 - 02/12/2026
  * 
  * Usage example in a controller:
  * 

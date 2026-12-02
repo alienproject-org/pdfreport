@@ -24,7 +24,7 @@ namespace AlienProject\PDFReport;
  *      $report->SetSection('ord_det', new DataProviderCSV('order_lines.csv', 'orderNumber={ord.orderNumber}', [ 'delimiter' => ';', 'decimalComma' => true ]));
  *
  * File :       DataProviderCSV.php
- * @version  	1.0.12 - 05/10/2026
+ * @version  	1.0.13 - 02/12/2026
  */
 class DataProviderCSV extends DataProviderArray
 {
